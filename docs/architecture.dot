@@ -1,0 +1,37 @@
+digraph G {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=13, nodesep=0.45, ranksep=0.55, pad=0.3, bgcolor="white"];
+  node  [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, penwidth=1.2, margin="0.18,0.10"];
+  edge  [fontname="Helvetica", fontsize=9.5, color="#444444", arrowsize=0.8];
+
+  src [label="Backblaze\nDrive Stats\n(public ZIPs, HTTPS)", fillcolor="#eeeeee", color="#888888"];
+  user [label="Team member\n(browser + SSH)", fillcolor="#eeeeee", color="#888888", shape=box];
+
+  subgraph cluster_aws {
+    label="AWS Cloud  (AWS Academy lab account)"; style="rounded,dashed"; color="#ff9900"; fontcolor="#cc7a00"; fontsize=13;
+    iam [label="IAM\nLabRole / instance profile\n(S3 read-write)", fillcolor="#f7e1e1", color="#c7254e"];
+    cw  [label="Amazon CloudWatch\nEC2 CPU / memory metrics", fillcolor="#f0e4f7", color="#8e44ad"];
+
+    subgraph cluster_vpc {
+      label="VPC public subnet  |  SG: inbound SSH 22"; style="rounded"; color="#2e86de"; fontcolor="#2e86de"; fontsize=11;
+      ec2 [label="Amazon EC2  (t3.large, Amazon Linux 2023)\n\n1. 02_ingest.sh   - download + upload\n2. preprocess.py   - filter, clean, label\n3. train_eval.py   - baseline vs proposed\n4. scaling.py       - 1 vs 2 threads", fillcolor="#fff1dc", color="#ff9900"];
+    }
+
+    subgraph cluster_s3 {
+      label="Amazon S3 bucket  (SSE-S3 encrypted, private)"; style="rounded"; color="#3f8624"; fontcolor="#3f8624"; fontsize=11;
+      raw  [label="raw/\ndata_Q1_2022.zip\ndata_Q2_2022.zip", fillcolor="#e3f2db", color="#3f8624"];
+      proc [label="processed/\nsmart_clean.parquet\ndataset_summary.json", fillcolor="#e3f2db", color="#3f8624"];
+      res  [label="results/  +  logs/\nmetrics CSV, figures,\nmodels, run logs", fillcolor="#e3f2db", color="#3f8624"];
+    }
+  }
+
+  src  -> ec2  [label="1  download"];
+  ec2  -> raw  [label="1  upload raw"];
+  raw  -> ec2  [label="2  read ZIPs", style=dashed];
+  ec2  -> proc [label="2  write Parquet"];
+  proc -> ec2  [label="3  read features", style=dashed];
+  ec2  -> res  [label="3-4  metrics, models"];
+  iam  -> ec2  [label="temporary credentials", style=dotted, color="#c7254e"];
+  ec2  -> cw   [label="metrics", style=dotted, color="#8e44ad"];
+  user -> ec2  [label="SSH / EC2 Connect"];
+  res  -> user [label="download results", style=dashed];
+}
