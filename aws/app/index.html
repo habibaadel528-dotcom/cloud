@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Disk Failure Prediction · CS489 Demo</title>
+<style>
+  :root { --ink:#16191f; --muted:#5f6b7a; --line:#e3e6ea; --bg:#f6f7f9; --card:#fff;
+          --ok:#1d8102; --warn:#b7791f; --bad:#d13212; --accent:#0972d3; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:#232f3e; color:#fff; padding:18px 28px; display:flex; align-items:baseline; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:20px; margin:0; font-weight:600; }
+  header span { color:#c9d1d9; font-size:13px; }
+  main { max-width:1100px; margin:24px auto; padding:0 20px; display:grid; grid-template-columns:1fr 340px; gap:20px; }
+  @media (max-width:900px){ main{ grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:20px; }
+  h2 { font-size:16px; margin:0 0 4px; }
+  p.sub { margin:0 0 14px; color:var(--muted); font-size:13px; }
+  .examples { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
+  button { font:inherit; border-radius:6px; border:1px solid var(--line); background:#fff; padding:7px 12px; cursor:pointer; }
+  button:hover { border-color:#9aa5b1; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; padding:10px 18px; width:100%; margin-top:14px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { border-bottom:1px solid var(--line); padding:5px 4px; text-align:center; }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  th small { display:block; font-weight:400; }
+  td:first-child { color:var(--muted); white-space:nowrap; }
+  input { width:100%; min-width:56px; padding:4px 5px; border:1px solid var(--line); border-radius:4px; text-align:right; font:inherit; font-size:13px; }
+  details { margin-top:12px; font-size:13px; }
+  details .grid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:8px; }
+  details label { color:var(--muted); font-size:12px; }
+  .result .prob { font-size:44px; font-weight:700; line-height:1.1; margin:6px 0; }
+  .bar { position:relative; height:12px; background:#eef0f3; border-radius:6px; margin:10px 0 4px; }
+  .bar i { position:absolute; left:0; top:0; bottom:0; border-radius:6px; background:var(--ok); width:0; transition:width .4s; }
+  .bar b { position:absolute; top:-4px; bottom:-4px; width:2px; background:var(--ink); }
+  .scale { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); }
+  .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-weight:700; font-size:13px; }
+  .badge.ok { background:#e9f6e5; color:var(--ok); } .badge.bad { background:#fdecea; color:var(--bad); }
+  .meta { font-size:12px; color:var(--muted); margin-top:12px; }
+  code, pre { font-family:Consolas, ui-monospace, monospace; font-size:12px; }
+  pre { background:#0f1b2a; color:#d6e2f0; padding:10px; border-radius:6px; white-space:pre-wrap; word-break:break-all; }
+  .foot { grid-column:1/-1; font-size:12px; color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Hard Disk Failure Prediction</h1>
+  <span>CS489 Cloud Computing · LightGBM proposed model on Amazon EC2 · predicts failure within 7 days</span>
+</header>
+<main>
+  <section class="card">
+    <h2>Daily SMART values of one drive</h2>
+    <p class="sub">Up to 8 days, oldest first. The API builds the same 7-day features used in training.</p>
+    <div class="examples">
+      <button onclick="load('healthy')">Example: healthy drive</button>
+      <button onclick="load('early')">Example: early warning signs</button>
+      <button onclick="load('degrading')">Example: degrading drive</button>
+    </div>
+    <table>
+      <thead><tr><th>Day</th>
+        <th>SMART 5<small>reallocated</small></th><th>SMART 187<small>uncorrectable</small></th>
+        <th>SMART 188<small>cmd timeout</small></th><th>SMART 197<small>pending</small></th>
+        <th>SMART 198<small>offline unc.</small></th><th>SMART 9<small>power-on h</small></th>
+        <th>SMART 194<small>temp °C</small></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <details>
+      <summary>Other SMART attributes (same value every day)</summary>
+      <div class="grid" id="others"></div>
+    </details>
+    <button class="primary" onclick="predict()">Predict</button>
+  </section>
+
+  <aside class="card result">
+    <h2>Prediction</h2>
+    <p class="sub">POST /predict on this server</p>
+    <div id="status" class="badge" style="display:none"></div>
+    <div class="prob" id="prob">–</div>
+    <div class="bar"><i id="fill"></i><b id="thr"></b></div>
+    <div class="scale"><span>0</span><span id="thrLabel">threshold</span><span>1</span></div>
+    <div class="meta" id="meta">Load an example or type values, then press Predict.</div>
+    <h2 style="margin-top:18px">Example call with curl (last 2 days, main attributes)</h2>
+    <pre id="curl">curl -X POST http://&lt;this-host&gt;/predict -H "Content-Type: application/json" -d '{"days":[...]}'</pre>
+    <div class="meta" id="served" style="font-weight:600"></div>
+    <div class="meta"><a href="/health" target="_blank">/health</a></div>
+  </aside>
+  <p class="foot">Example inputs are illustrative values chosen to show how the model reacts; they are not records from the Backblaze dataset. Model: LightGBM, 17 raw SMART attributes + 44 temporal features, trained on Backblaze data from Jan–Apr 2022 (ST4000DM000).</p>
+</main>
+<script>
+const COLS = ["smart_5_raw","smart_187_raw","smart_188_raw","smart_197_raw","smart_198_raw","smart_9_raw","smart_194_raw"];
+const OTHERS = {smart_1_raw:120000000, smart_7_raw:600000000, smart_183_raw:0, smart_184_raw:0, smart_189_raw:0,
+                smart_193_raw:35000, smart_199_raw:0, smart_240_raw:39000, smart_241_raw:45000000000, smart_242_raw:120000000000};
+const N = 8;
+const hours = i => 40000 + 24*i;
+const EX = {
+  healthy:   i => ({smart_5_raw:0, smart_187_raw:0, smart_188_raw:0, smart_197_raw:0, smart_198_raw:0, smart_9_raw:hours(i), smart_194_raw:26}),
+  early:     i => ({smart_5_raw:0, smart_187_raw:[0,0,2,5,9,14,22,35][i], smart_188_raw:0, smart_197_raw:0, smart_198_raw:0, smart_9_raw:hours(i), smart_194_raw:27}),
+  degrading: i => ({smart_5_raw:[0,0,0,8,8,16,24,48][i], smart_187_raw:[0,0,2,5,9,14,22,35][i], smart_188_raw:0,
+                    smart_197_raw:[0,0,8,8,16,24,40,64][i], smart_198_raw:[0,0,8,8,16,24,40,64][i], smart_9_raw:hours(i), smart_194_raw:28}),
+};
+function render() {
+  const tb = document.getElementById("rows");
+  for (let i = 0; i < N; i++) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${i === N-1 ? "today" : "day −" + (N-1-i)}</td>` +
+      COLS.map(c => `<td><input type="number" id="${c}_${i}" value="0"></td>`).join("");
+    tb.appendChild(tr);
+  }
+  document.getElementById("others").innerHTML = Object.entries(OTHERS).map(([k,v]) =>
+    `<div><label>${k.replace("_raw","").replace("smart_","SMART ")}</label><input type="number" id="o_${k}" value="${v}"></div>`).join("");
+}
+function load(name) { for (let i = 0; i < N; i++) { const d = EX[name](i); COLS.forEach(c => document.getElementById(`${c}_${i}`).value = d[c]); } predict(); }
+function payload() {
+  const days = [];
+  for (let i = 0; i < N; i++) {
+    const d = {};
+    COLS.forEach(c => d[c] = Number(document.getElementById(`${c}_${i}`).value) || 0);
+    Object.keys(OTHERS).forEach(k => d[k] = Number(document.getElementById("o_" + k).value) || 0);
+    days.push(d);
+  }
+  return {days};
+}
+async function predict() {
+  const body = payload();
+  const r = await fetch("/predict", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  const j = await r.json();
+  if (!r.ok) { document.getElementById("meta").textContent = "Error: " + j.error; return; }
+  const p = j.failure_probability, t = j.threshold;
+  document.getElementById("prob").textContent = (p*100).toFixed(1) + "%";
+  const fill = document.getElementById("fill");
+  fill.style.width = (p*100) + "%";
+  fill.style.background = j.alarm ? "var(--bad)" : (p > 0.3 ? "var(--warn)" : "var(--ok)");
+  document.getElementById("thr").style.left = (t*100) + "%";
+  document.getElementById("thrLabel").textContent = "alarm threshold " + t;
+  const s = document.getElementById("status");
+  s.style.display = "inline-block";
+  s.className = "badge " + (j.alarm ? "bad" : "ok");
+  s.textContent = j.alarm ? "ALARM: likely to fail within 7 days" : "No alarm";
+  document.getElementById("meta").textContent = `Probability of failure within ${j.horizon_days} days · ${j.days_used} days used · server latency ${j.latency_ms} ms`;
+  if (j.served_by) document.getElementById("served").textContent =
+    `Served by ${j.served_by.runtime} ${j.served_by.id} in ${j.served_by.az}`;
+  const last = body.days.slice(-2).map(d => Object.fromEntries(COLS.map(c => [c, d[c]])));
+  document.getElementById("curl").textContent =
+    `curl -X POST http://${location.host}/predict -H "Content-Type: application/json" -d '${JSON.stringify({days:last})}'`;
+}
+render(); load("healthy");
+</script>
+</body>
+</html>

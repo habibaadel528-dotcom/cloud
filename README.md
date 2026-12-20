@@ -38,3 +38,33 @@ git clone https://github.com/habibaadel528-dotcom/cloud.git && cd cloud
 * Amazon Linux 2023 mounts `/tmp` in RAM (~2 GB), too small for the 1 GB Backblaze ZIPs. Before step 3 run:
   `sudo mkdir -p /opt/dfp/work && sudo rm -rf /tmp/dfp && sudo ln -s /opt/dfp/work /tmp/dfp`
 * A 6 GiB swap file was added because training peaks at about 3.6 GB RAM.
+
+## Serving stack on AWS (CloudFormation) — `aws/`
+
+![Architecture](docs/architecture_v2.png)
+
+The trained model is served by a load-balanced, auto-scaling API, created by one CloudFormation template.
+
+| Path | What it is |
+|---|---|
+| `aws/cfn/stack.yaml` | CloudFormation template (38 resources): VPC 10.20.0.0/16 with public + private subnets in 2 AZs, internet gateway, NAT gateway, S3 gateway endpoint, chained security groups, versioned S3 bucket (SSE-S3, Block Public Access, TLS-only policy, lifecycle), launch template, Application Load Balancer, Auto Scaling group (t3.micro, min 2 / max 4, step scaling on CPU), Lambda fleet scoring with S3 trigger, CloudWatch dashboard, log groups and 4 alarms |
+| `aws/app/` | Flask API (`app.py`), web page, trained model (`model_proposed.txt`, seed 42, threshold 0.9357), `Dockerfile` |
+| `aws/lambda/fleet_scoring.py` | Lambda: scores every drive in a CSV uploaded to `input/`, writes `results/alerts/`, publishes `DrivesScored` / `DrivesAtRisk` |
+| `aws/lambda/demo_fleet.csv` | 40 illustrative drives × 8 days (not dataset records) |
+| `aws/deploy_all.sh` | One-command deploy for CloudShell (bundles everything above) |
+| `aws/tools/loadtest.py`, `cleanup.sh`, `update_stack.sh` | Load test, delete everything, update the running stack |
+
+### Run it (AWS Academy sandbox, us-east-1, CloudShell)
+
+```bash
+bash deploy_all.sh                       # ~6 min: stack, app bundle, health checks, Lambda test
+python3 ~/cs489/tools/loadtest.py http://<alb-dns> 12 64    # shows scale-out 2 → 3
+bash ~/cs489/tools/cleanup.sh            # empty the versioned bucket and delete the stack
+```
+
+Parameters: `CreateRoles=true` creates the least-privilege roles defined in the template; the sandbox denies `iam:CreateRole`, so `deploy_all.sh` passes `false` and uses `LabInstanceProfile` / `LabRole`. ECR and ECS are also denied in the sandbox, so the container image is defined (`Dockerfile`) but not deployed.
+
+### Results of the 20 Dec 2026 run
+- Stack created in ~3 min; both API servers healthy (us-east-1a, us-east-1b) after ~2 min.
+- Lambda scored 40 drives in 0.63 s and flagged the 3 degrading ones.
+- Load test (64 threads, ~500 req/s): requests split evenly across AZs; scale-out alarm at 00:23 UTC → desired capacity 2 → 3; 3 healthy targets.

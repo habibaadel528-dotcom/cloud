@@ -1,0 +1,568 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CS489 disk failure prediction - main stack. VPC with public and private subnets in two
+  Availability Zones, versioned S3 data bucket, Application Load Balancer, Auto Scaling group
+  of API servers, Lambda fleet scoring, and CloudWatch dashboard, logs and alarms.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique name for the data bucket
+  CreateRoles:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: >-
+      true = create the least-privilege roles defined below. The AWS Academy sandbox denies
+      iam:CreateRole, so there we pass false and use LabInstanceProfile / LabRole instead.
+  LabInstanceProfile:
+    Type: String
+    Default: LabInstanceProfile
+  LabRoleArn:
+    Type: String
+    Default: ""
+    Description: Existing role for Lambda when CreateRoles is false
+  UseNat:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: true = API servers in private subnets behind a NAT gateway
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  MinSize:
+    Type: Number
+    Default: 2
+  MaxSize:
+    Type: Number
+    Default: 4
+  CpuTarget:
+    Type: Number
+    Default: 35
+    Description: Average CPU % above which the Auto Scaling group adds servers
+
+Conditions:
+  OwnRoles: !Equals [!Ref CreateRoles, "true"]
+  Nat: !Equals [!Ref UseNat, "true"]
+
+Resources:
+  # ---------------- Networking ----------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: cs489-dfp-vpc}]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: cs489-dfp-igw}]
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: cs489-public-a}]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: cs489-public-b}]
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: cs489-private-a}]
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: cs489-private-b}]
+  PublicRt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: cs489-public-rt}]
+  PublicDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref PublicRt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  PublicAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRt}
+  PublicAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRt}
+  NatEip:
+    Type: AWS::EC2::EIP
+    Condition: Nat
+    DependsOn: IgwAttach
+    Properties:
+      Domain: vpc
+      Tags: [{Key: Name, Value: cs489-nat-eip}]
+  NatGw:
+    Type: AWS::EC2::NatGateway
+    Condition: Nat
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{Key: Name, Value: cs489-nat}]
+  PrivateRt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: cs489-private-rt}]
+  PrivateDefault:
+    Type: AWS::EC2::Route
+    Condition: Nat
+    Properties: {RouteTableId: !Ref PrivateRt, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref NatGw}
+  PrivateAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRt}
+  PrivateAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRt}
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PublicRt, !Ref PrivateRt]
+
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Load balancer - HTTP from the internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP from the internet}
+      Tags: [{Key: Name, Value: cs489-alb-sg}]
+  AppSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API servers and containers - port 80 from the load balancer only, no SSH
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbSg, Description: from ALB only}
+      Tags: [{Key: Name, Value: cs489-app-sg}]
+
+  # ---------------- Storage ----------------
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LambdaS3Permission
+    Properties:
+      BucketName: !Ref BucketName
+      VersioningConfiguration: {Status: Enabled}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - Id: raw-to-infrequent-access
+            Status: Enabled
+            Prefix: raw/
+            Transitions: [{StorageClass: STANDARD_IA, TransitionInDays: 30}]
+          - Id: expire-old-logs
+            Status: Enabled
+            Prefix: logs/
+            ExpirationInDays: 90
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt FleetScoring.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - {Name: prefix, Value: input/}
+                  - {Name: suffix, Value: .csv}
+      Tags: [{Key: Project, Value: CS489}]
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!Sub "arn:aws:s3:::${BucketName}", !Sub "arn:aws:s3:::${BucketName}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  # ---------------- IAM (least privilege, when the account allows creating roles) ----------------
+  ApiRole:
+    Type: AWS::IAM::Role
+    Condition: OwnRoles
+    Properties:
+      Description: CS489 API servers - read app bundle, write logs and metrics only
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: cs489-api-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: s3:GetObject, Resource: !Sub "arn:aws:s3:::${BucketName}/app/*"}
+              - {Effect: Allow, Action: s3:PutObject, Resource: !Sub "arn:aws:s3:::${BucketName}/logs/*"}
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !GetAtt ApiLogs.Arn
+              - {Effect: Allow, Action: [cloudwatch:PutMetricData, ec2:DescribeTags], Resource: "*"}
+  ApiProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: OwnRoles
+    Properties: {Roles: [!Ref ApiRole]}
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Condition: OwnRoles
+    Properties:
+      Description: CS489 fleet scoring Lambda - read input/, write results/alerts/, metrics and logs
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: cs489-lambda-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: s3:GetObject, Resource: !Sub "arn:aws:s3:::${BucketName}/input/*"}
+              - {Effect: Allow, Action: s3:PutObject, Resource: !Sub "arn:aws:s3:::${BucketName}/results/alerts/*"}
+              - {Effect: Allow, Action: cloudwatch:PutMetricData, Resource: "*"}
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cs489-fleet-scoring:*"
+
+  # ---------------- Compute: launch template, ALB, Auto Scaling ----------------
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /cs489/dfp-api, RetentionInDays: 14}
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: cs489-dfp-api
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !If [OwnRoles, !Ref ApiProfile, !Ref LabInstanceProfile]
+        SecurityGroupIds: [!Ref AppSg]
+        Monitoring: {Enabled: true}
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2, HttpEndpoint: enabled}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: cs489-dfp-api}, {Key: Project, Value: CS489}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # Configure an API server: fetch the bundle from S3, run gunicorn under systemd, ship logs to CloudWatch.
+            export HOME=/root
+            exec > >(tee -a /var/log/dfp-setup.log) 2>&1
+            echo "== $(date -u) setup start"
+            dnf install -y python3-pip amazon-cloudwatch-agent >/dev/null
+            mkdir -p /opt/dfp-api /var/log/dfp-api && cd /opt/dfp-api
+            for i in $(seq 1 90); do aws s3 cp s3://${BucketName}/app/bundle.tgz . --only-show-errors && break; echo "waiting for bundle"; sleep 10; done
+            tar xzf bundle.tgz && cd app
+            pip3 install -q -r requirements-demo.txt
+            G=$(command -v gunicorn || echo /usr/local/bin/gunicorn)
+            cat > /etc/systemd/system/dfp-api.service <<UNIT
+            [Unit]
+            Description=CS489 disk failure prediction API
+            After=network-online.target
+            [Service]
+            WorkingDirectory=/opt/dfp-api/app
+            ExecStart=$G -w 2 -b 0.0.0.0:80 --access-logfile /var/log/dfp-api/access.log --error-logfile /var/log/dfp-api/app.log --log-level info app:app
+            Restart=always
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+            systemctl daemon-reload && systemctl enable --now dfp-api
+            cat > /opt/aws/amazon-cloudwatch-agent/etc/cw.json <<'CW'
+            {"logs":{"logs_collected":{"files":{"collect_list":[
+             {"file_path":"/var/log/dfp-api/access.log","log_group_name":"/cs489/dfp-api","log_stream_name":"{instance_id}-access"},
+             {"file_path":"/var/log/dfp-api/app.log","log_group_name":"/cs489/dfp-api","log_stream_name":"{instance_id}-app"},
+             {"file_path":"/var/log/dfp-setup.log","log_group_name":"/cs489/dfp-api","log_stream_name":"{instance_id}-setup"}]}}},
+             "metrics":{"namespace":"CS489/DFP","append_dimensions":{"AutoScalingGroupName":"${!aws:AutoScalingGroupName}"},
+              "metrics_collected":{"mem":{"measurement":["mem_used_percent"]}}}}
+            CW
+            /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/cw.json || echo "CloudWatch agent not started"
+            sleep 3; curl -s localhost/health; echo
+            echo "== $(date -u) setup done"
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: cs489-dfp-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      SecurityGroups: [!Ref AlbSg]
+  ApiTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: cs489-dfp-ec2
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref ApiTargets}]
+  Asg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [PublicDefault]
+    Properties:
+      AutoScalingGroupName: cs489-dfp-asg
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref MinSize
+      VPCZoneIdentifier: !If
+        - Nat
+        - [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+        - [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      TargetGroupARNs: [!Ref ApiTargets]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 420
+      DefaultInstanceWarmup: 120
+      MetricsCollection: [{Granularity: 1Minute}]
+      Tags:
+        - {Key: Project, Value: CS489, PropagateAtLaunch: true}
+  ScaleOutPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref Asg
+      PolicyType: StepScaling
+      AdjustmentType: ChangeInCapacity
+      EstimatedInstanceWarmup: 180
+      StepAdjustments:
+        - {MetricIntervalLowerBound: 0, MetricIntervalUpperBound: 30, ScalingAdjustment: 1}
+        - {MetricIntervalLowerBound: 30, ScalingAdjustment: 2}
+  ScaleInPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref Asg
+      PolicyType: SimpleScaling
+      AdjustmentType: ChangeInCapacity
+      ScalingAdjustment: -1
+      Cooldown: "300"
+  ScaleOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cs489-scale-out-cpu
+      AlarmDescription: Add API servers when average CPU is above the target in 2 of the last 3 minutes
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: AutoScalingGroupName, Value: !Ref Asg}]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref CpuTarget
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref ScaleOutPolicy]
+  ScaleInAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cs489-scale-in-cpu
+      AlarmDescription: Remove one API server when average CPU stays below 10% for 10 minutes
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: AutoScalingGroupName, Value: !Ref Asg}]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 10
+      Threshold: 10
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref ScaleInPolicy]
+
+  # ---------------- Monitoring ----------------
+  HighCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cs489-asg-high-cpu
+      AlarmDescription: Average CPU of the API servers above 70% for 5 minutes
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: AutoScalingGroupName, Value: !Ref Asg}]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  UnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cs489-alb-unhealthy-targets
+      AlarmDescription: At least one API server failing its health check for 2 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !GetAtt ApiTargets.TargetGroupFullName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: CS489-DiskFailure
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+           {"type":"text","x":0,"y":0,"width":24,"height":2,"properties":{"markdown":"## CS489 disk failure prediction on AWS\nALB http://${AlbDns} · Auto Scaling group ${Asg} · bucket ${BucketName}"}},
+           {"type":"metric","x":0,"y":2,"width":12,"height":6,"properties":{"title":"API servers: average CPU % (scale out above ${CpuTarget}%)","region":"${AWS::Region}","stat":"Average","period":60,
+             "metrics":[["AWS/EC2","CPUUtilization","AutoScalingGroupName","${Asg}"]],
+             "annotations":{"horizontal":[{"value":${CpuTarget},"label":"scale out"},{"value":70,"label":"alarm"}]}}},
+           {"type":"metric","x":12,"y":2,"width":12,"height":6,"properties":{"title":"Auto Scaling group: instances","region":"${AWS::Region}","stat":"Average","period":60,
+             "metrics":[["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","${Asg}"],["AWS/AutoScaling","GroupDesiredCapacity","AutoScalingGroupName","${Asg}"]]}},
+           {"type":"metric","x":0,"y":8,"width":12,"height":6,"properties":{"title":"Load balancer: requests per minute","region":"${AWS::Region}","stat":"Sum","period":60,
+             "metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${AlbFull}"]]}},
+           {"type":"metric","x":12,"y":8,"width":12,"height":6,"properties":{"title":"Load balancer: response time (s) and healthy targets","region":"${AWS::Region}","period":60,
+             "metrics":[["AWS/ApplicationELB","TargetResponseTime","LoadBalancer","${AlbFull}",{"stat":"Average"}],
+                        ["AWS/ApplicationELB","HealthyHostCount","TargetGroup","${TgFull}","LoadBalancer","${AlbFull}",{"stat":"Minimum","yAxis":"right"}]]}},
+           {"type":"metric","x":0,"y":14,"width":12,"height":6,"properties":{"title":"Lambda fleet scoring: drives scored and at risk","region":"${AWS::Region}","stat":"Sum","period":300,
+             "metrics":[["CS489/DFP","DrivesScored"],["CS489/DFP","DrivesAtRisk"],["AWS/Lambda","Invocations","FunctionName","cs489-fleet-scoring",{"yAxis":"right"}]]}},
+           {"type":"log","x":12,"y":14,"width":12,"height":6,"properties":{"title":"API predictions (CloudWatch Logs)","region":"${AWS::Region}",
+             "query":"SOURCE '/cs489/dfp-api' | fields @timestamp, @logStream, @message | filter @message like /predict/ | sort @timestamp desc | limit 20","view":"table"}},
+           {"type":"alarm","x":0,"y":20,"width":24,"height":3,"properties":{"title":"Alarms","alarms":["${ScaleOutAlarm.Arn}","${ScaleInAlarm.Arn}","${HighCpuAlarm.Arn}","${UnhealthyHostsAlarm.Arn}"]}}
+          ]}
+        - AlbDns: !GetAtt Alb.DNSName
+          AlbFull: !GetAtt Alb.LoadBalancerFullName
+          TgFull: !GetAtt ApiTargets.TargetGroupFullName
+
+  # ---------------- Serverless: Lambda fleet scoring ----------------
+  FleetScoringLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/cs489-fleet-scoring, RetentionInDays: 14}
+  FleetScoring:
+    Type: AWS::Lambda::Function
+    DependsOn: FleetScoringLogs
+    Properties:
+      FunctionName: cs489-fleet-scoring
+      Description: Scores every drive in a CSV uploaded to input/ through the prediction API
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 120
+      MemorySize: 256
+      Role: !If [OwnRoles, !GetAtt LambdaRole.Arn, !Ref LabRoleArn]
+      Environment:
+        Variables:
+          API_URL: !Sub "http://${Alb.DNSName}"
+      Code:
+        ZipFile: |
+          """CS489 fleet scoring: runs when a CSV of daily SMART values lands in s3://<bucket>/input/.
+          Scores every drive through the prediction API behind the load balancer, writes the
+          at-risk list to results/alerts/, and publishes DrivesScored / DrivesAtRisk to CloudWatch."""
+          import csv, io, json, os, time, urllib.parse, urllib.request
+          from collections import defaultdict
+          import boto3
+
+          s3 = boto3.client("s3")
+          cw = boto3.client("cloudwatch")
+          API = os.environ["API_URL"].rstrip("/") + "/predict"
+
+
+          def score(days):
+              req = urllib.request.Request(API, data=json.dumps({"days": days}).encode(),
+                                           headers={"Content-Type": "application/json"})
+              return json.load(urllib.request.urlopen(req, timeout=10))
+
+
+          def handler(event, context):
+              rec = event["Records"][0]["s3"]
+              bucket = rec["bucket"]["name"]
+              key = urllib.parse.unquote_plus(rec["object"]["key"])
+              rows = csv.DictReader(io.StringIO(s3.get_object(Bucket=bucket, Key=key)["Body"].read().decode()))
+              drives = defaultdict(list)
+              for r in rows:
+                  drives[r["serial_number"]].append(r)
+              t0, out = time.time(), []
+              for serial, rs in drives.items():
+                  rs.sort(key=lambda r: r["date"])
+                  days = [{k: float(v) for k, v in r.items() if k.startswith("smart_") and v != ""} for r in rs[-8:]]
+                  res = score(days)
+                  out.append({"serial_number": serial, "last_date": rs[-1]["date"],
+                              "failure_probability": res["failure_probability"], "alarm": res["alarm"],
+                              "served_by": res.get("served_by", {}).get("id")})
+              out.sort(key=lambda d: -d["failure_probability"])
+              risky = [d for d in out if d["alarm"]]
+              name = key.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+              report = {"source": f"s3://{bucket}/{key}", "drives_scored": len(out), "drives_at_risk": len(risky),
+                        "seconds": round(time.time() - t0, 2), "at_risk": risky, "all": out}
+              s3.put_object(Bucket=bucket, Key=f"results/alerts/{name}-alerts.json",
+                            Body=json.dumps(report, indent=2).encode(), ContentType="application/json")
+              cw.put_metric_data(Namespace="CS489/DFP", MetricData=[
+                  {"MetricName": "DrivesScored", "Value": len(out), "Unit": "Count"},
+                  {"MetricName": "DrivesAtRisk", "Value": len(risky), "Unit": "Count"}])
+              print(json.dumps({k: report[k] for k in ("source", "drives_scored", "drives_at_risk", "seconds")}))
+              return {"drives_scored": len(out), "drives_at_risk": len(risky)}
+  LambdaS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref FleetScoring
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::${BucketName}"
+      SourceAccount: !Ref AWS::AccountId
+
+
+Outputs:
+  ApiUrl: {Value: !Sub "http://${Alb.DNSName}"}
+  Bucket: {Value: !Ref DataBucket}
+  VpcId: {Value: !Ref Vpc, Export: {Name: cs489-VpcId}}
+  AppSubnets:
+    Value: !If [Nat, !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]], !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]]
+    Export: {Name: cs489-AppSubnets}
+  PublicSubnetA: {Value: !Ref PublicSubnetA}
+  AlbArn: {Value: !Ref Alb, Export: {Name: cs489-AlbArn}}
+  AppSg: {Value: !Ref AppSg, Export: {Name: cs489-AppSg}}
+  AsgName: {Value: !Ref Asg}
+  Dashboard: {Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/CS489-DiskFailure"}
